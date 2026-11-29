@@ -45,24 +45,32 @@ def _normal_moving_average(ary, win_size=5):
     return avg
 
 
-def _px_diffs(ary, win_sizes):
+def _px_diffs(ary, win_sizes, mode="dollar"):
     ary = np.asarray(ary, dtype=np.float64)
     offsets = np.cumsum(win_sizes)
     px_avg_0 = _normal_moving_average(ary, win_size=5)
     for win_size, offset in zip(win_sizes, offsets):
         px_avg_i = _normal_moving_average(ary, win_size=win_size)
-        yield px_avg_i[offset:] - px_avg_0[:-offset]
+        if mode == "log":
+            yield np.log(np.maximum(px_avg_i[offset:], 1e-12)) - np.log(np.maximum(px_avg_0[:-offset], 1e-12))
+        elif mode == "dollar":
+            yield px_avg_i[offset:] - px_avg_0[:-offset]
+        else:
+            raise ValueError(f"unknown label mode {mode!r}; expected 'dollar' or 'log'")
 
 
-def seq_to_label(ary, win_sizes=WIN_SIZES, thresholds=None):
+def seq_to_label(ary, win_sizes=WIN_SIZES, thresholds=None, mode="dollar"):
     """Notebook label definition, with optionally supplied (train-fitted) thresholds.
+
+    mode="dollar" reproduces the original dollar-difference targets; mode="log" uses
+    scale-invariant log-price differences so quantile thresholds do not drift with price level.
 
     Returns (labels, thresholds). `labels` has shape (len(ary) - max_offset, len(win_sizes)),
     values in [-1, 1]. With `thresholds=None` they are fitted on `ary` itself, which is
     exactly the notebook's behaviour - use that for the TRAIN split only.
     """
     labels, fitted = [], []
-    for k, px_diff in enumerate(_px_diffs(ary, win_sizes)):
+    for k, px_diff in enumerate(_px_diffs(ary, win_sizes, mode=mode)):
         if thresholds is None:
             lt = np.quantile(px_diff, q=LT_Q, axis=0)
             gt = np.quantile(px_diff, q=GT_Q, axis=0)
@@ -76,16 +84,17 @@ def seq_to_label(ary, win_sizes=WIN_SIZES, thresholds=None):
     return np.concatenate([l[:n, None] for l in labels], axis=1).astype(np.float32), fitted
 
 
-def labels_for_splits(mid_by_split, win_sizes=WIN_SIZES):
-    """Build labels for train/val/test; thresholds fitted on train only.
+def labels_for_splits(mid_by_split, win_sizes=WIN_SIZES, mode="dollar"):
+    """Build labels for train/val/test (+ any extra splits); thresholds fitted on train only.
 
-    mid_by_split: {"train": array, "val": array, "test": array} of midpoint prices.
+    mid_by_split: {"train": array, "val": array, ...} of midpoint prices.
     Returns {split: labels}.
     """
     out = {}
-    out["train"], thr = seq_to_label(mid_by_split["train"], win_sizes)
-    for split in ("val", "test"):
-        out[split], _ = seq_to_label(mid_by_split[split], win_sizes, thresholds=thr)
+    out["train"], thr = seq_to_label(mid_by_split["train"], win_sizes, mode=mode)
+    for split, ary in mid_by_split.items():
+        if split != "train":
+            out[split], _ = seq_to_label(ary, win_sizes, thresholds=thr, mode=mode)
     return out
 
 

@@ -105,6 +105,7 @@ class EnvConfig:
     reward: str = "net_asset_change"
     reward_scale: float = None          # None = the reward's own default
     reward_kwargs: dict = field(default_factory=dict)
+    factor_dim: int = 8                 # width of factors_{split}.npy (0 = auto-detect from file)
 
     @property
     def signal_cols(self):
@@ -120,7 +121,9 @@ class EnvConfig:
 
     @property
     def state_dim(self):
-        return 2 + 8 + len(self.signal_cols)
+        if self.factor_dim <= 0:
+            raise ValueError("factor_dim is 0 (auto-detect); read state_dim from TradingEnv or Market")
+        return 2 + self.factor_dim + len(self.signal_cols)
 
     @property
     def num_levels(self):
@@ -147,6 +150,13 @@ class Market:
     def __init__(self, prepared_dir, factor_dir, split, cfg, device):
         m = np.load(Path(prepared_dir) / f"market_{split}.npz")
         factors = np.load(Path(factor_dir) / f"factors_{split}.npy").astype(np.float32)
+        if factors.ndim == 1:
+            factors = factors[:, None]
+        if cfg.factor_dim > 0 and factors.shape[1] != cfg.factor_dim:
+            raise ValueError(
+                f"{split}: factors_{split}.npy has {factors.shape[1]} cols, "
+                f"expected cfg.factor_dim={cfg.factor_dim}"
+            )
         price = m["midpoint"].astype(np.float64)
         if len(factors) != len(price):
             raise ValueError(f"{split}: {len(factors)} factor rows vs {len(price)} price rows")
@@ -159,6 +169,8 @@ class Market:
         feat = np.concatenate([factors] + cols, axis=1) if cols else factors
         self.split = split
         self.n = len(price)
+        self.factor_dim = int(factors.shape[1])
+        self.state_dim = 2 + int(feat.shape[1])
         self.price = th.tensor(price, device=device)
         self.feat = th.tensor(np.nan_to_num(feat), dtype=th.float32, device=device)
         self.gate = None
@@ -184,7 +196,7 @@ class TradingEnv:
         self.m, self.cfg, self.n_env, self.mode = market, cfg, num_envs, mode
         self.dev = market.device
         self.gen = th.Generator(device="cpu").manual_seed(seed)
-        self.state_dim, self.action_dim = cfg.state_dim, 3
+        self.state_dim, self.action_dim = market.state_dim, 3
         self.lo_level = -cfg.max_position if cfg.allow_short else 0
         self.reward_fn = make_reward(cfg.reward, num_envs, self.dev, cfg.reward_scale, **cfg.reward_kwargs)
         g, lag = cfg.step_gap, cfg.exec_lag

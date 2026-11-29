@@ -21,35 +21,72 @@ import torch.nn as nn
 
 class _RecurrentNet(nn.Module):
     """skip=True adds a linear path from the current bar's inputs to the outputs (before the tanh), alongside
-    the recurrent path (experiment 14/15). With skip=False the module and its weights are exactly as before."""
+    the recurrent path (experiment 14/15). With skip=False and bottleneck_dim=0 the module and its weights
+    are exactly as before.
 
-    def __init__(self, cell, inp_dim, mid_dim, out_dim, num_layers=2, dropout=0.1, skip=False):
+    bottleneck_dim > 0 inserts a regularized k-dim representation layer (Linear -> LayerNorm -> Tanh)
+    before the supervised prediction head so downstream RL can consume k-dim (e.g. 8/16/32/64) GRU
+    representations while keeping the 8-horizon supervised objective unchanged.
+    """
+
+    def __init__(self, cell, inp_dim, mid_dim, out_dim, num_layers=2, dropout=0.1, skip=False,
+                 bottleneck_dim=0):
         super().__init__()
+        self.bottleneck_dim = int(bottleneck_dim)
         self.inp = nn.Sequential(nn.Linear(inp_dim, mid_dim), nn.LayerNorm(mid_dim), nn.GELU())
         self.rnn = cell(mid_dim, mid_dim, num_layers=num_layers, batch_first=True,
                         dropout=dropout if num_layers > 1 else 0.0)
-        self.out = nn.Sequential(nn.Dropout(dropout), nn.Linear(mid_dim, mid_dim), nn.GELU(),
-                                 nn.Linear(mid_dim, out_dim), nn.Tanh())
+        if self.bottleneck_dim > 0:
+            self.bottleneck = nn.Sequential(
+                nn.Dropout(dropout),
+                nn.Linear(mid_dim, mid_dim),
+                nn.GELU(),
+                nn.Linear(mid_dim, self.bottleneck_dim),
+                nn.LayerNorm(self.bottleneck_dim),
+                nn.Tanh(),
+            )
+            self.head = nn.Linear(self.bottleneck_dim, out_dim)
+            self.out = None
+        else:
+            self.bottleneck = None
+            self.head = None
+            self.out = nn.Sequential(nn.Dropout(dropout), nn.Linear(mid_dim, mid_dim), nn.GELU(),
+                                     nn.Linear(mid_dim, out_dim), nn.Tanh())
         self.skip = nn.Linear(inp_dim, out_dim) if skip else None
         if skip:                      # start as a pure GRU: the shortcut grows only if it helps
             nn.init.zeros_(self.skip.weight)
             nn.init.zeros_(self.skip.bias)
 
+    def encode(self, x, hid=None):
+        """Return (representation, hid): k-dim bottleneck if bottleneck_dim > 0, else predictions."""
+        h, hid = self.rnn(self.inp(x), hid)
+        if self.bottleneck is not None:
+            return self.bottleneck(h), hid
+        if self.skip is None:
+            return self.out(h), hid
+        return th.tanh(self.out[:-1](h) + self.skip(x)), hid
+
     def forward(self, x, hid=None):
         h, hid = self.rnn(self.inp(x), hid)
+        if self.bottleneck is not None:
+            z = self.bottleneck(h)
+            logits = self.head(z) + (self.skip(x) if self.skip is not None else 0.0)
+            return th.tanh(logits), hid
         if self.skip is None:
             return self.out(h), hid
         return th.tanh(self.out[:-1](h) + self.skip(x)), hid
 
 
 class LSTMNet(_RecurrentNet):
-    def __init__(self, inp_dim, mid_dim, out_dim, num_layers=2, dropout=0.1, skip=False):
-        super().__init__(nn.LSTM, inp_dim, mid_dim, out_dim, num_layers, dropout, skip)
+    def __init__(self, inp_dim, mid_dim, out_dim, num_layers=2, dropout=0.1, skip=False,
+                 bottleneck_dim=0):
+        super().__init__(nn.LSTM, inp_dim, mid_dim, out_dim, num_layers, dropout, skip, bottleneck_dim)
 
 
 class GRUNet(_RecurrentNet):
-    def __init__(self, inp_dim, mid_dim, out_dim, num_layers=2, dropout=0.1, skip=False):
-        super().__init__(nn.GRU, inp_dim, mid_dim, out_dim, num_layers, dropout, skip)
+    def __init__(self, inp_dim, mid_dim, out_dim, num_layers=2, dropout=0.1, skip=False,
+                 bottleneck_dim=0):
+        super().__init__(nn.GRU, inp_dim, mid_dim, out_dim, num_layers, dropout, skip, bottleneck_dim)
 
 
 class _PositionalEncoding(nn.Module):

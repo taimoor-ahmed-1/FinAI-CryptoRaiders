@@ -70,10 +70,11 @@ class RnnConfig:
     input_noise: float = 0.01
     label_noise: float = 0.01      # notebook: smoothing 0.1 * 0.1
     skip_head: int = 1024          # notebook never sampled the first 1024 train rows (factor warm-up)
-    train_exclude: tuple = ()      # ((lo, hi), ...) train rows no training window may touch (cross-fitting, E20)
     amp: bool = True               # mixed precision on GPU
     seed: int = 0
     device: str = "auto"
+    export_mode: str = "predictions"       # "predictions" (8) | "bottleneck" (k) | "both" (k + 8)
+    no_cross_split_warmup: bool = False    # True avoids warming up val/test across an embargo gap
 
 
 class SeqData:
@@ -96,25 +97,10 @@ class SeqData:
     def labelled(self, split):
         return self.y[split].shape[0]
 
-    def allowed_starts(self, seq_len, skip_head, exclude=()):
-        """Window starts in train whose rows [i0, i0 + seq_len) avoid every excluded [lo, hi) range."""
+    def sample_train(self, batch_size, seq_len, skip_head, input_noise, label_noise):
         hi = self.labelled("train") - seq_len
         lo = min(skip_head, max(hi - 1, 0))
-        i0 = np.arange(lo, hi + 1)
-        ok = np.ones(len(i0), dtype=bool)
-        for a, b in exclude:
-            ok &= (i0 + seq_len <= a) | (i0 >= b)
-        if not ok.any():
-            raise ValueError("no training window left after the exclusions")
-        return th.from_numpy(i0[ok]).to(self.device)
-
-    def sample_train(self, batch_size, seq_len, skip_head, input_noise, label_noise, starts=None):
-        if starts is None:
-            hi = self.labelled("train") - seq_len
-            lo = min(skip_head, max(hi - 1, 0))
-            i0 = th.randint(lo, hi + 1, (batch_size,), device=self.device)
-        else:
-            i0 = starts[th.randint(0, len(starts), (batch_size,), device=self.device)]
+        i0 = th.randint(lo, hi + 1, (batch_size,), device=self.device)
         ids = i0[:, None] + th.arange(seq_len, device=self.device)[None, :]
         x = self.x_all[ids]                               # train rows start at offset 0
         y = self.y["train"][ids]
@@ -139,14 +125,19 @@ class SeqData:
 
 
 @th.no_grad()
-def _run(net, x, amp):
+def _run(net, x, amp, encode=False):
     with th.autocast(device_type=x.device.type, dtype=th.float16, enabled=amp):
-        out, _ = net(x)
+        if encode:
+            if not hasattr(net, "encode"):
+                raise ValueError(f"{type(net).__name__} does not implement encode() for bottleneck export")
+            out, _ = net.encode(x)
+        else:
+            out, _ = net(x)
     return out.float()
 
 
 @th.no_grad()
-def predict_series(net, x_all, seq_len, wup_dim, amp=False, batch=64):
+def predict_series(net, x_all, seq_len, wup_dim, amp=False, batch=64, encode=False):
     """Causal prediction for every row of `x_all` (T, F) -> (T, out_dim) float32.
 
     Row t is predicted by a window that ends at or after t and starts from a fresh
@@ -164,13 +155,41 @@ def predict_series(net, x_all, seq_len, wup_dim, amp=False, batch=64):
     ar = th.arange(seq_len, device=x_all.device)
     for b in range(0, len(starts), batch):
         ss = th.tensor(starts[b:b + batch], device=x_all.device)
-        y = _run(net, x_all[ss[:, None] + ar[None, :]], amp).cpu().numpy()
+        y = _run(net, x_all[ss[:, None] + ar[None, :]], amp, encode=encode).cpu().numpy()
         if out is None:
             out = np.empty((n, y.shape[-1]), dtype=np.float32)
         for k, s in enumerate(ss.tolist()):
             keep = 0 if s == 0 else wup_dim
             out[s + keep: s + seq_len] = y[k, keep:]
     return out
+
+
+def _predict_splits(net, data, seq_len, wup_dim, amp=False, export_mode="predictions",
+                    no_cross_split_warmup=False):
+    """Return (preds_by_split, exported_by_split) respecting export_mode and embargo boundaries."""
+    if export_mode not in ("predictions", "bottleneck", "both"):
+        raise ValueError(f"unknown export_mode {export_mode!r}")
+
+    def _run_mode(encode):
+        if no_cross_split_warmup:
+            return {
+                s: predict_series(
+                    net,
+                    data.x_all[data.offset[s]: data.offset[s] + data.length[s]],
+                    seq_len, wup_dim, amp=amp, encode=encode,
+                )
+                for s in data.splits
+            }
+        full = predict_series(net, data.x_all, seq_len, wup_dim, amp=amp, encode=encode)
+        return {s: full[data.offset[s]: data.offset[s] + data.length[s]] for s in data.splits}
+
+    preds = _run_mode(encode=False)
+    if export_mode == "predictions":
+        return preds, preds
+    emb = _run_mode(encode=True)
+    if export_mode == "bottleneck":
+        return preds, emb
+    return preds, {s: np.concatenate([emb[s], preds[s]], axis=1).astype(np.float32) for s in data.splits}
 
 
 def label_metrics(pred, lab):
@@ -197,14 +216,12 @@ def _optimizer(cfg, params):
     raise ValueError(f"unknown optimizer {cfg.optimizer!r}")
 
 
-def train_rnn(cfg, prepared_dir, out_dir, trial=None, verbose=True, save_factors=True, save_splits=None):
+def train_rnn(cfg, prepared_dir, out_dir, trial=None, verbose=True, save_factors=True):
     """Train one model; write checkpoint, factors and metrics to `out_dir`.
 
     `trial` is an optional Optuna trial: validation loss is reported to it and the
     run is pruned when Optuna says so. `save_factors=False` skips writing the
-    factor arrays (tuning trials - they are ~40 MB each); `save_splits` limits which splits are written.
-    `cfg.train_exclude` keeps every training window away from the given train rows (cross-fitting).
-    Returns the metrics dict.
+    factor arrays (tuning trials - they are ~40 MB each). Returns the metrics dict.
     """
     cfg = cfg if isinstance(cfg, RnnConfig) else RnnConfig(**cfg)
     out = Path(out_dir)
@@ -224,7 +241,6 @@ def train_rnn(cfg, prepared_dir, out_dir, trial=None, verbose=True, save_factors
     if cfg.max_steps > 0:
         steps = min(steps, cfg.max_steps)
     steps = max(steps, 1)
-    starts = data.allowed_starts(cfg.seq_len, cfg.skip_head, cfg.train_exclude) if cfg.train_exclude else None
     vstarts = th.tensor(data.valid_starts("val", cfg.seq_len, cfg.wup_dim, cfg.valid_windows), device=device)
     ar = th.arange(cfg.seq_len, device=device)
     if verbose:
@@ -249,7 +265,7 @@ def train_rnn(cfg, prepared_dir, out_dir, trial=None, verbose=True, save_factors
     stop_reason = "step budget"
     net.train()
     for step in range(steps):
-        x, y = data.sample_train(cfg.batch_size, cfg.seq_len, cfg.skip_head, cfg.input_noise, cfg.label_noise, starts)
+        x, y = data.sample_train(cfg.batch_size, cfg.seq_len, cfg.skip_head, cfg.input_noise, cfg.label_noise)
         with th.autocast(device_type=device.type, dtype=th.float16, enabled=amp):
             pred, _ = net(x)
         loss = ((pred.float() - y) ** 2)[:, cfg.wup_dim:].mean()
@@ -289,14 +305,18 @@ def train_rnn(cfg, prepared_dir, out_dir, trial=None, verbose=True, save_factors
             break
 
     net.load_state_dict(th.load(ckpt, map_location=device))
-    factors = predict_series(net, data.x_all, cfg.seq_len, cfg.wup_dim, amp=amp)
+    preds_by_split, exported_by_split = _predict_splits(
+        net, data, cfg.seq_len, cfg.wup_dim, amp=amp,
+        export_mode=cfg.export_mode, no_cross_split_warmup=cfg.no_cross_split_warmup,
+    )
+    export_dim = int(exported_by_split["train"].shape[1])
     metrics = {"arch": cfg.arch, "params": n_params, "steps_run": step + 1, "stop_reason": stop_reason,
-               "best_val_loss_windows": best, "minutes": round((time.time() - t0) / 60, 2)}
+               "best_val_loss_windows": best, "export_mode": cfg.export_mode, "export_dim": export_dim,
+               "minutes": round((time.time() - t0) / 60, 2)}
     for s in data.splits:
-        f = factors[data.offset[s]: data.offset[s] + data.length[s]]
-        if save_factors and (save_splits is None or s in save_splits):
-            np.save(out / f"factors_{s}.npy", f)
-        metrics[s] = label_metrics(f, data.y[s].cpu().numpy())
+        if save_factors:
+            np.save(out / f"factors_{s}.npy", exported_by_split[s])
+        metrics[s] = label_metrics(preds_by_split[s], data.y[s].cpu().numpy())
     metrics["run"] = seeding.run_info(cfg.seed)
 
     (out / "config.json").write_text(json.dumps(dataclasses.asdict(cfg), indent=2))
@@ -323,18 +343,117 @@ def export_factors(model_dir, prepared_dir, out_dir, device="auto", verbose=True
     data = SeqData(prepared_dir, device)
     net = build_rnn(cfg.arch, data.inp_dim, data.out_dim, **cfg.hp).to(device)
     net.load_state_dict(th.load(model_dir / "best_model.pt", map_location=device))
-    factors = predict_series(net, data.x_all, cfg.seq_len, cfg.wup_dim, amp=False)
-    metrics = {"source_model": str(model_dir), "arch": cfg.arch, "seed": cfg.seed}
+    preds_by_split, exported_by_split = _predict_splits(
+        net, data, cfg.seq_len, cfg.wup_dim, amp=False,
+        export_mode=cfg.export_mode, no_cross_split_warmup=cfg.no_cross_split_warmup,
+    )
+    metrics = {"source_model": str(model_dir), "arch": cfg.arch, "seed": cfg.seed,
+               "export_mode": cfg.export_mode, "export_dim": int(exported_by_split["train"].shape[1])}
     for s in data.splits:
-        f = factors[data.offset[s]: data.offset[s] + data.length[s]]
-        np.save(out / f"factors_{s}.npy", f)
-        metrics[s] = label_metrics(f, data.y[s].cpu().numpy())
+        np.save(out / f"factors_{s}.npy", exported_by_split[s])
+        metrics[s] = label_metrics(preds_by_split[s], data.y[s].cpu().numpy())
     (out / "config.json").write_text(json.dumps(dataclasses.asdict(cfg), indent=2))
     (out / "metrics.json").write_text(json.dumps(metrics, indent=2))
     if verbose:
         print(f"[rnn] {cfg.arch} s{cfg.seed} applied to {prepared_dir} | "
               + " | ".join(f"{s}: mse {metrics[s]['mse']:.4f} ic {metrics[s]['ic_mean']:+.3f}" for s in data.splits))
     return metrics
+
+
+def train_rnn_oof(cfg, prepared_dir, out_dir, n_folds=4, purge_bars=900, verbose=True):
+    """Train full-train model for val/test/stress_bear + expanding-window OOF factors for train.
+
+    Each OOF fold k (k = 1..n_folds-1) trains strictly on train[:fold_start - purge_bars] and
+    predicts train[fold_start:fold_end], so RL training on `factors_train.npy` sees realistic
+    out-of-sample factor noise instead of in-sample overfit predictions. Fold 0 (earliest block)
+    falls back to the full-train model (masked out by `start_skip` or kept as warm-up).
+    """
+    cfg = cfg if isinstance(cfg, RnnConfig) else RnnConfig(**cfg)
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    # 1. Full model on all of train -> produces val / test / stress_bear factors + fold-0 fallback
+    full_dir = out / "full"
+    full_metrics = train_rnn(cfg, prepared_dir, full_dir, verbose=verbose, save_factors=True)
+    device = seeding.pick_device(cfg.device)
+    amp = bool(cfg.amp and device.type == "cuda")
+    data = SeqData(prepared_dir, device)
+
+    oof_train = np.load(full_dir / "factors_train.npy").copy()
+    n_train = data.length["train"]
+    edges = np.linspace(0, n_train, n_folds + 1).round().astype(int).tolist()
+    fold_stats = []
+
+    for k in range(1, n_folds):
+        f_start, f_end = edges[k], edges[k + 1]
+        fit_end = f_start - purge_bars
+        if fit_end <= cfg.seq_len + cfg.skip_head:
+            raise ValueError(f"OOF fold {k}: fit_end={fit_end} too small for seq_len={cfg.seq_len}")
+        if verbose:
+            print(f"[rnn-oof] fold {k}/{n_folds - 1}: fit [0:{fit_end:,}] -> predict [{f_start:,}:{f_end:,}]")
+
+        seeding.set_seed(cfg.seed + 100 * k)
+        net = build_rnn(cfg.arch, data.inp_dim, data.out_dim, **cfg.hp).to(device)
+        opt = _optimizer(cfg, net.parameters())
+        scaler = th.amp.GradScaler("cuda", enabled=amp)
+        fold_steps = max(1, int(fit_end / cfg.seq_len / cfg.batch_size * cfg.epoch))
+        if cfg.max_steps > 0:
+            fold_steps = min(fold_steps, cfg.max_steps)
+
+        hi = min(fit_end, data.labelled("train")) - cfg.seq_len
+        lo = min(cfg.skip_head, max(hi - 1, 0))
+        t0 = time.time()
+        net.train()
+        for _ in range(fold_steps):
+            i0 = th.randint(lo, hi + 1, (cfg.batch_size,), device=device)
+            ids = i0[:, None] + th.arange(cfg.seq_len, device=device)[None, :]
+            x = data.x_all[ids]
+            y = data.y["train"][ids]
+            if cfg.input_noise:
+                x = x + th.randn_like(x) * cfg.input_noise
+            if cfg.label_noise:
+                y = (y + th.randn_like(y) * cfg.label_noise).clamp(-1.0, 1.0)
+            with th.autocast(device_type=device.type, dtype=th.float16, enabled=amp):
+                pred, _ = net(x)
+            loss = ((pred.float() - y) ** 2)[:, cfg.wup_dim:].mean()
+            opt.zero_grad(set_to_none=True)
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
+            th.nn.utils.clip_grad_norm_(net.parameters(), cfg.clip_grad_norm)
+            scaler.step(opt)
+            scaler.update()
+            if cfg.max_minutes and (time.time() - t0) / 60 > cfg.max_minutes / max(1, n_folds - 1):
+                break
+
+        # Predict fold slice with causal warm-up ending at f_end (no future leakage)
+        ctx_start = max(0, f_start - cfg.wup_dim)
+        x_slice = data.x_all[ctx_start:f_end]
+        p_slice = predict_series(net, x_slice, cfg.seq_len, cfg.wup_dim, amp=amp, encode=False)
+        if cfg.export_mode == "predictions":
+            e_slice = p_slice
+        else:
+            z_slice = predict_series(net, x_slice, cfg.seq_len, cfg.wup_dim, amp=amp, encode=True)
+            e_slice = z_slice if cfg.export_mode == "bottleneck" else np.concatenate([z_slice, p_slice], axis=1)
+        keep_from = f_start - ctx_start
+        oof_train[f_start:f_end] = e_slice[keep_from:].astype(np.float32)
+
+        y_fold = data.y["train"][f_start:min(f_end, data.labelled("train"))].cpu().numpy()
+        p_fold = p_slice[keep_from:keep_from + len(y_fold)]
+        fold_stats.append({"fold": k, "fit_end": fit_end, "start": f_start, "end": f_end,
+                           "steps": fold_steps, **label_metrics(p_fold, y_fold)})
+
+    # Write final factor files directly into out_dir (OOF train + full-model val/test/stress_bear)
+    np.save(out / "factors_train.npy", oof_train.astype(np.float32))
+    for s in data.splits:
+        if s != "train":
+            src = full_dir / f"factors_{s}.npy"
+            if src.exists():
+                np.save(out / f"factors_{s}.npy", np.load(src))
+    summary = {**full_metrics, "oof": True, "n_folds": n_folds, "purge_bars": purge_bars,
+               "oof_valid_start": int(edges[1]), "oof_folds": fold_stats}
+    (out / "config.json").write_text(json.dumps(dataclasses.asdict(cfg), indent=2))
+    (out / "metrics.json").write_text(json.dumps(summary, indent=2))
+    return summary
 
 
 def main():

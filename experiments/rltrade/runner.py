@@ -66,19 +66,24 @@ class CheckpointSelector:
     count come from that pass. Checkpoints that cannot be a new best are not confirmed.
     """
 
-    def __init__(self, metric="sharpe", min_trades=5):
-        self.metric, self.min_trades = metric, min_trades
+    def __init__(self, metric="sharpe", min_trades=5, screen_margin=0.5):
+        self.metric, self.min_trades, self.screen_margin = metric, min_trades, screen_margin
         self.score, self.step, self.state, self.eligible = -np.inf, 0, None, None
 
-    def consider(self, chunked, exact, get_state, steps):
+    def consider(self, chunked, exact, get_state, steps, already_exact=False):
         """chunked: metrics of the chunked backtest; exact: () -> metrics of the single pass.
 
         Returns (eligible, exact_metrics_or_None); eligible is None when not confirmed.
+        Uses `screen_margin` so a policy penalized by chunk-boundary resets still gets
+        confirmed on the exact single pass.
         """
         exact_m, eligible, score = None, None, None
         if chunked["num_trades"] < self.min_trades:          # cannot meet the rule in a single pass either
             eligible, score = False, INVALID_SCORE
-        elif chunked[self.metric] > self.score or self.state is None:
+        elif already_exact:
+            exact_m = chunked
+            score, eligible = selection_score(exact_m, self.metric, self.min_trades)
+        elif chunked[self.metric] + self.screen_margin > self.score or self.state is None:
             exact_m = exact()
             score, eligible = selection_score(exact_m, self.metric, self.min_trades)
         if score is not None and (score > self.score or self.state is None):
@@ -196,6 +201,11 @@ def run(spec, prepared_dir, factor_dir, out_root, device="auto", overwrite=False
     cfg = spec.env
     needed = ("val",) + eval_splits if spec.agent in BASELINES else ("train", "val") + eval_splits
     mk = {s: _market(prepared_dir, factor_dir, s, cfg, dev) for s in dict.fromkeys(needed)}
+    state_dim = mk["val"].state_dim
+    factor_dim = mk["val"].factor_dim
+    if cfg.factor_dim <= 0:
+        cfg = dataclasses.replace(cfg, factor_dim=factor_dim)
+        spec = dataclasses.replace(spec, env=cfg)
     ppy = cfg.periods_per_year
     val_curve = []
     sel = CheckpointSelector(spec.select_metric, spec.min_val_trades)
@@ -205,7 +215,7 @@ def run(spec, prepared_dir, factor_dir, out_root, device="auto", overwrite=False
         policy = make_baseline(spec.agent, spec.seed)
         agent_cfg = {}
     else:
-        agent = make_agent(spec.agent, cfg.state_dim, 3, dev, spec.seed, **spec.agent_hp)
+        agent = make_agent(spec.agent, state_dim, 3, dev, spec.seed, **spec.agent_hp)
         agent_cfg = agent.config()
         env = TradingEnv(mk["train"], cfg, num_envs=agent.cfg.num_envs, mode="train", seed=spec.seed)
 
@@ -214,8 +224,13 @@ def run(spec, prepared_dir, factor_dir, out_root, device="auto", overwrite=False
             m = compute_metrics(run_policy(pol, mk["val"], cfg, chunks=spec.val_chunks), ppy)
             snapshot = lambda: {k: {n: t.detach().cpu().clone() for n, t in v.items()}   # noqa: E731
                                 for k, v in ag.state_dict().items()}
-            eligible, exact_m = sel.consider(m, lambda: compute_metrics(run_policy(pol, mk["val"], cfg, chunks=1), ppy),
-                                             snapshot, steps)
+            eligible, exact_m = sel.consider(
+                m,
+                lambda: compute_metrics(run_policy(pol, mk["val"], cfg, chunks=1), ppy),
+                snapshot,
+                steps,
+                already_exact=(spec.val_chunks == 1),
+            )
             val_curve.append({"steps": steps, "eligible": eligible,
                               **{k: m[k] for k in ("sharpe", "cum_return_pct", "max_drawdown_pct", "num_trades")},
                               **({"exact_sharpe": exact_m["sharpe"], "exact_trades": exact_m["num_trades"]}
@@ -260,7 +275,7 @@ def run(spec, prepared_dir, factor_dir, out_root, device="auto", overwrite=False
     row = {"run_id": spec.run_id, "experiment": spec.experiment, "agent": spec.agent,
            "state": cfg.state if cfg.signals is None else "+".join(cfg.signals),
            "signal_source": cfg.signal_source, "reward": cfg.reward, "tag": spec.tag, "seed": spec.seed,
-           "state_dim": cfg.state_dim, "total_steps": spec.total_steps if spec.agent not in BASELINES else 0,
+           "state_dim": state_dim, "factor_dim": factor_dim, "total_steps": spec.total_steps if spec.agent not in BASELINES else 0,
            "best_step": sel.step if spec.agent not in BASELINES else 0, "select_metric": spec.select_metric,
            "select_min_trades": spec.min_val_trades if spec.agent not in BASELINES else "",
            "selection_eligible": sel.eligible if spec.agent not in BASELINES else "",

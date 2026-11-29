@@ -37,6 +37,14 @@ class NetAssetChange(Reward):
         return (eq_next - eq_prev) * self.scale
 
 
+class LogReturn(Reward):
+    """Scale-invariant per-step log return, net of costs."""
+
+    def __call__(self, eq_prev, eq_next, level_prev, level_new):
+        eps = 1e-8
+        return th.log(eq_next.clamp(min=eps) / eq_prev.clamp(min=eps)) * self.scale
+
+
 class LegacyShaped(Reward):
     def __init__(self, num_envs, device, scale=100.0, trade_bonus=0.001, profit_bonus=0.01):
         super().__init__(num_envs, device, scale)
@@ -50,6 +58,7 @@ class LegacyShaped(Reward):
 
 REWARDS = {
     "net_asset_change": NetAssetChange,
+    "log_return": LogReturn,
     "legacy_shaped": LegacyShaped,
 }
 
