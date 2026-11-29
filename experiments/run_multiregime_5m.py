@@ -88,9 +88,9 @@ def main():
     # 2. Baselines on 4h and 1h grids (exact 5m bar_minutes=5 annualization)
     configs = [
         ("4h_log", 48, "log_return", 100.0, {}),
-        ("4h_dd", 48, "drawdown_penalized", 100.0, {"dd_coef": 0.5}),
+        ("4h_dd", 48, "drawdown_penalized", 100.0, {"lam": 0.5}),
         ("1h_log", 12, "log_return", 100.0, {}),
-        ("1h_dd", 12, "drawdown_penalized", 100.0, {"dd_coef": 0.5}),
+        ("1h_dd", 12, "drawdown_penalized", 100.0, {"lam": 0.5}),
     ]
     if args.smoke:
         configs = configs[:1]
