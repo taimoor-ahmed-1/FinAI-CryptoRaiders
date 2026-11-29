@@ -106,6 +106,7 @@ class EnvConfig:
     reward_scale: float = None          # None = the reward's own default
     reward_kwargs: dict = field(default_factory=dict)
     factor_dim: int = 8                 # width of factors_{split}.npy (0 = auto-detect from file)
+    bar_minutes: int = 1                # bar resolution in minutes (1 for 1m bars, 5 for 5m bars)
 
     @property
     def signal_cols(self):
@@ -131,7 +132,7 @@ class EnvConfig:
 
     @property
     def periods_per_year(self):
-        return BARS_PER_YEAR / self.step_gap
+        return (BARS_PER_YEAR / self.bar_minutes) / self.step_gap
 
 
 def _scale_signal(col, x):
