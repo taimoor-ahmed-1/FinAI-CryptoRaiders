@@ -223,7 +223,7 @@ def build_tweet_signals_from_4h_csv(grid: pd.DatetimeIndex, tweets_4h_csv: Path)
     daily = agg4[["sent_4h", "risk_4h"]].resample("1D").mean().shift(1)
     re_d = daily.reindex(grid.floor("D"))
 
-    return {
+    out = {
         "sent_4h": re4["sent_4h"].fillna(3.0).to_numpy(dtype=np.float32),
         "risk_4h": re4["risk_4h"].fillna(1.5).to_numpy(dtype=np.float32),
         "tail_risk_4h": re4["tail_risk_4h"].fillna(0.0).to_numpy(dtype=np.float32),
@@ -232,6 +232,13 @@ def build_tweet_signals_from_4h_csv(grid: pd.DatetimeIndex, tweets_4h_csv: Path)
         "sentiment_score": re_d["sent_4h"].fillna(3.0).to_numpy(dtype=np.float32),
         "risk_score": re_d["risk_4h"].fillna(1.5).to_numpy(dtype=np.float32),
     }
+    # Pass through any additional denoised v2 columns (e.g. risk_ema24h, tail_ema72h, sent_ema24h)
+    for col in agg4.columns:
+        if col in out or col == "tweet_count_4h":
+            continue
+        default = 3.0 if col.startswith("sent") else (1.5 if col.startswith("risk") else 0.0)
+        out[col] = re4[col].fillna(default).to_numpy(dtype=np.float32)
+    return out
 
 
 def main():
