@@ -76,6 +76,8 @@ SIGNAL_SCALE = {
     "risk_score": (1.0, 5.0),
     "sentiment_weighted": (1.0, 5.0),
     "risk_weighted": (1.0, 5.0),
+    "sent_4h": (1.0, 5.0),
+    "risk_4h": (1.0, 5.0),
     "tweet_volume": "log1p",
 }
 BARS_PER_YEAR = 365 * 24 * 60          # 1-minute bars, crypto trades 24/7

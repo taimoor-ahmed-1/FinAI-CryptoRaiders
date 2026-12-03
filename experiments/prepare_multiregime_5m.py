@@ -211,10 +211,34 @@ def build_tweet_signals(grid: pd.DatetimeIndex, tweets_csv: Path) -> dict[str, n
     }
 
 
+def build_tweet_signals_from_4h_csv(grid: pd.DatetimeIndex, tweets_4h_csv: Path) -> dict[str, np.ndarray]:
+    """Load pre-aggregated privacy-safe 4-hour tweet signals (avail_utc, sent_4h, risk_4h, tail_risk_4h, ext_sent_4h)."""
+    agg4 = pd.read_csv(tweets_4h_csv, parse_dates=["avail_utc"]).set_index("avail_utc").sort_index()
+    if agg4.index.tz is None:
+        agg4.index = agg4.index.tz_localize("UTC")
+    re4 = agg4.reindex(grid, method="ffill", limit=48)       # valid up to 4h (48 x 5m bars)
+    has_4h = re4["sent_4h"].notna().to_numpy(dtype=np.float32)
+
+    # Also compute 1-day lagged daily averages from the 4h windows
+    daily = agg4[["sent_4h", "risk_4h"]].resample("1D").mean().shift(1)
+    re_d = daily.reindex(grid.floor("D"))
+
+    return {
+        "sent_4h": re4["sent_4h"].fillna(3.0).to_numpy(dtype=np.float32),
+        "risk_4h": re4["risk_4h"].fillna(1.5).to_numpy(dtype=np.float32),
+        "tail_risk_4h": re4["tail_risk_4h"].fillna(0.0).to_numpy(dtype=np.float32),
+        "ext_sent_4h": re4["ext_sent_4h"].fillna(0.0).to_numpy(dtype=np.float32),
+        "has_tweets_4h": has_4h,
+        "sentiment_score": re_d["sent_4h"].fillna(3.0).to_numpy(dtype=np.float32),
+        "risk_score": re_d["risk_4h"].fillna(1.5).to_numpy(dtype=np.float32),
+    }
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--market", default="market_data/BTC_5m_2020-01-01_2026-06-06.csv.gz")
-    ap.add_argument("--tweets", default="bitcoin_tweets_scored.csv", help="Optional scored tweets CSV")
+    ap.add_argument("--tweets", default="bitcoin_tweets_scored.csv", help="Optional raw scored tweets CSV")
+    ap.add_argument("--tweets-4h", default="", help="Optional pre-aggregated 4h tweet signals CSV (tweets_4h_signals.csv)")
     ap.add_argument("--out", default="initiation/data/prepared_5m_multiregime")
     args = ap.parse_args()
 
@@ -225,6 +249,8 @@ def main():
     print(f"Loading {args.market} ...")
     df = pd.read_csv(args.market, parse_dates=["bar_start"]).set_index("bar_start").sort_index()
     feats_raw, names = build_features(df)
+    vol_24h_idx = names.index("vol_24h")
+    vol_24h_raw = feats_raw[:, vol_24h_idx].astype(np.float32)
     print(f"Built {len(names)} causal features across {len(df):,} 5m bars.")
 
     # Slice splits
@@ -240,10 +266,14 @@ def main():
     dead = [names[i] for i in range(len(names)) if hi[i] <= lo[i]]
     np.savez(out / "norm.npz", lo=lo, hi=hi, names=np.array(names))
 
-    # Optional fresh 4-hour tweet signals
+    # Optional fresh 4-hour tweet signals (prefer --tweets-4h, fall back to --tweets)
+    tw_4h_path = Path(args.tweets_4h) if args.tweets_4h else None
     tw_path = Path(args.tweets) if args.tweets else None
     tw_sigs = {}
-    if tw_path and tw_path.exists():
+    if tw_4h_path and tw_4h_path.exists():
+        print(f"Joining pre-aggregated 4-hour causal tweet signals from {tw_4h_path} ...")
+        tw_sigs = build_tweet_signals_from_4h_csv(df.index, tw_4h_path)
+    elif tw_path and tw_path.exists():
         print(f"Joining fresh 4-hour causal tweet signals from {tw_path} ...")
         tw_sigs = build_tweet_signals(df.index, tw_path)
 
@@ -273,7 +303,8 @@ def main():
         np.save(out / f"labels_{s}.npy", y_s)
         extra_tw = {k: v[m] for k, v in tw_sigs.items()}
         # midpoint stores real bar `open` so exec_lag=1 executes at exact next-bar open[i+1]
-        np.savez(out / f"market_{s}.npz", midpoint=o_s, close=c_s, spread=sp_s, time_ns=t_s, **extra_tw)
+        np.savez(out / f"market_{s}.npz", midpoint=o_s, close=c_s, spread=sp_s, time_ns=t_s,
+                 vol_24h=vol_24h_raw[m], **extra_tw)
 
         bh_ret = 100.0 * (o_s[-1] / o_s[0] - 1.0)
         split_meta[s] = {
