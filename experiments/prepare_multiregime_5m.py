@@ -216,6 +216,11 @@ def build_tweet_signals_from_4h_csv(grid: pd.DatetimeIndex, tweets_4h_csv: Path)
     agg4 = pd.read_csv(tweets_4h_csv, parse_dates=["avail_utc"]).set_index("avail_utc").sort_index()
     if agg4.index.tz is None:
         agg4.index = agg4.index.tz_localize("UTC")
+    # Causal 72h EMAs for composite stress (derived strictly from v2 4h columns if present)
+    if "bear_clean_eng" in agg4.columns and "bear_ema72h" not in agg4.columns:
+        agg4["bear_ema72h"] = agg4["bear_clean_eng"].ewm(span=18, adjust=False).mean()
+    if "sent_clean_eng" in agg4.columns and "sent_ema72h" not in agg4.columns:
+        agg4["sent_ema72h"] = agg4["sent_clean_eng"].ewm(span=18, adjust=False).mean()
     re4 = agg4.reindex(grid, method="ffill", limit=48)       # valid up to 4h (48 x 5m bars)
     has_4h = re4["sent_4h"].notna().to_numpy(dtype=np.float32)
 
